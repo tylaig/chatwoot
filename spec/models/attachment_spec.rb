@@ -579,4 +579,42 @@ RSpec.describe Attachment do
       expect(attachment.errors[:file]).to include('size is too big')
     end
   end
+
+  # HEIC/HEIF arrives from iPhones as image/* but Chrome/Firefox cannot paint it. Without a
+  # converter the bubble shows IMAGE_UNAVAILABLE and no download affordance; convert when
+  # heif-convert is present, otherwise demote to file so the agent can still download.
+  describe 'HEIC normalization' do
+    let(:heic_bytes) { Rails.root.join('spec/assets/avatar.png').binread }
+
+    it 'converts HEIC to JPEG when heif-convert is available' do
+      attachment = message.attachments.new(account_id: message.account_id, file_type: :image)
+      attachment.file.attach(io: StringIO.new(heic_bytes), filename: 'photo.heic', content_type: 'image/heic',
+                             identify: false)
+
+      allow(attachment).to receive(:heif_convert_bin).and_return('/usr/bin/heif-convert')
+      allow(attachment).to receive(:system) do |_bin, _src, dest, **_opts|
+        File.binwrite(dest, Rails.root.join('spec/assets/avatar.png').binread)
+        true
+      end
+
+      attachment.save!
+
+      expect(attachment.file_type).to eq('image')
+      expect(attachment.extension).to eq('jpg')
+      expect(attachment.file.blob.content_type).to eq('image/jpeg')
+      expect(attachment.file.filename.to_s).to eq('photo.jpg')
+    end
+
+    it 'falls back to file type when heif-convert is missing' do
+      attachment = message.attachments.new(account_id: message.account_id, file_type: :image)
+      attachment.file.attach(io: StringIO.new(heic_bytes), filename: 'photo.heic', content_type: 'image/heic',
+                             identify: false)
+      allow(attachment).to receive(:heif_convert_bin).and_return(nil)
+
+      attachment.save!
+
+      expect(attachment.file_type).to eq('file')
+      expect(attachment.file.blob.content_type).to eq('image/heic')
+    end
+  end
 end

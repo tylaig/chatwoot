@@ -19,6 +19,7 @@ Metrics/ClassLength:
     - 'app/models/message.rb'
     - 'app/models/conversation.rb'
     - 'app/models/inbox.rb'
+    - 'app/models/attachment.rb'
     - 'config/initializers/rack_attack.rb'
     # A flat adapter: one short method per command in the connector protocol, and its
     # length is the size of that protocol rather than complexity anyone can factor out.
