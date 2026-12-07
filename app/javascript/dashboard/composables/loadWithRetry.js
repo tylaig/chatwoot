@@ -7,34 +7,45 @@ export const useLoadWithRetry = (config = {}) => {
 
   const isLoaded = ref(false);
   const hasError = ref(false);
+  const loadedUrl = ref('');
 
   const loadWithRetry = async url => {
-    const attemptLoad = async () => {
+    // Bust HTTP caches on retry: a first-attempt 500/404 (e.g. ActiveStorage
+    // FileNotFoundError before the blob finishes uploading) otherwise sticks
+    // in the browser cache and every retry fails with the same response.
+    const urlForAttempt = attempt => {
+      if (attempt === 0) return url;
+      const sep = url.includes('?') ? '&' : '?';
+      return `${url}${sep}_retry=${attempt}&_=${Date.now()}`;
+    };
+
+    const attemptLoad = async attempt => {
+      const requestUrl = urlForAttempt(attempt);
       return new Promise((resolve, reject) => {
         let media;
         if (type === 'image') {
           media = new Image();
-          media.onload = () => resolve();
+          media.onload = () => resolve(requestUrl);
           media.onerror = () => reject(new Error('Failed to load image'));
         } else if (type === 'audio') {
           media = new Audio();
-          media.onloadedmetadata = () => resolve();
+          media.onloadedmetadata = () => resolve(requestUrl);
           media.onerror = () => reject(new Error('Failed to load audio'));
         } else if (type === 'video') {
           media = document.createElement('video');
           media.preload = 'metadata';
-          media.onloadedmetadata = () => resolve();
+          media.onloadedmetadata = () => resolve(requestUrl);
           media.onerror = () => reject(new Error('Failed to load video'));
         } else {
-          fetch(url)
+          fetch(requestUrl, { cache: 'no-store' })
             .then(res => {
-              if (res.ok) resolve();
+              if (res.ok) resolve(requestUrl);
               else reject(new Error('Failed to load resource'));
             })
             .catch(err => reject(err));
           return;
         }
-        media.src = url;
+        media.src = requestUrl;
       });
     };
 
@@ -46,7 +57,7 @@ export const useLoadWithRetry = (config = {}) => {
 
     const retry = async (attempt = 0) => {
       try {
-        await attemptLoad();
+        loadedUrl.value = await attemptLoad(attempt);
         hasError.value = false;
         isLoaded.value = true;
       } catch (error) {
@@ -66,6 +77,7 @@ export const useLoadWithRetry = (config = {}) => {
   return {
     isLoaded,
     hasError,
+    loadedUrl,
     loadWithRetry,
   };
 };
