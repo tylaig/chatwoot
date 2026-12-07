@@ -229,91 +229,121 @@ class Attachment < ApplicationRecord
 
     ctype = file.blob&.content_type.to_s.downcase
     fname = file.filename.to_s.downcase
-    is_heic = ctype.include?('heic') || ctype.include?('heif') || fname.end_with?('.heic', '.heif')
-    is_raw = ctype.include?('tiff') || ctype.include?('dng') || fname.end_with?('.dng', '.tif', '.tiff')
-    return unless is_heic || is_raw
+    return normalize_heic_image_attachment if heic_like?(ctype, fname)
+    return unless dng_tiff_like?(ctype, fname)
 
-    if is_heic
-      normalize_heic_image_attachment
-      return if file_type == 'image' && extension == 'jpeg'
-    end
+    convert_dng_tiff_to_jpeg!
+  rescue StandardError => e
+    Rails.logger.warn("[Attachment#normalize_raw_image_attachment] Failed for attachment #{id}: #{e.message}")
+  end
 
+  def convert_dng_tiff_to_jpeg!
     with_raw_attachment_tempfile do |tmp_path|
-      data = File.binread(tmp_path)
-      jpegs = []
-      pos = 0
-      while (start_idx = data.index("\xFF\xD8\xFF".b, pos))
-        end_idx = data.index("\xFF\xD9".b, start_idx + 3)
-        break unless end_idx
-
-        jpg_bytes = data[start_idx..(end_idx + 1)]
-        jpegs << jpg_bytes if jpg_bytes.bytesize > 10_000
-        pos = end_idx + 2
-      end
-
-      best_jpg = jpegs.max_by(&:bytesize)
-      return unless best_jpg && best_jpg.bytesize > 15_000
+      best_jpg = extract_largest_embedded_jpeg(File.binread(tmp_path))
+      next unless best_jpg && best_jpg.bytesize > 15_000
 
       self.file_type = :image
       self.extension = 'jpeg'
       file.attach(
         io: StringIO.new(best_jpg),
-        filename: file.filename.to_s.sub(/\.(dng|tiff|tif|heic|heif)\z/i, '.jpeg'),
+        filename: file.filename.to_s.sub(/\.(dng|tiff|tif)\z/i, '.jpeg'),
         content_type: 'image/jpeg'
       )
     end
-  rescue StandardError => e
-    Rails.logger.warn("[Attachment#normalize_raw_image_attachment] Failed for attachment #{id}: #{e.message}")
+  end
+
+  def extract_largest_embedded_jpeg(data)
+    jpegs = []
+    pos = 0
+    while (start_idx = data.index("\xFF\xD8\xFF".b, pos))
+      end_idx = data.index("\xFF\xD9".b, start_idx + 3)
+      break unless end_idx
+
+      jpg_bytes = data[start_idx..(end_idx + 1)]
+      jpegs << jpg_bytes if jpg_bytes.bytesize > 10_000
+      pos = end_idx + 2
+    end
+    jpegs.max_by(&:bytesize)
+  end
+
+  def heic_like?(ctype, fname)
+    ctype.include?('heic') || ctype.include?('heif') || fname.end_with?('.heic', '.heif')
+  end
+
+  def dng_tiff_like?(ctype, fname)
+    ctype.include?('tiff') || ctype.include?('dng') || fname.end_with?('.dng', '.tif', '.tiff')
   end
 
   def normalize_heic_image_attachment
+    converted = false
     with_raw_attachment_tempfile do |tmp_path|
-      out_file = Tempfile.new(['cw_heic_', '.jpeg'])
-      out_path = out_file.path
-      out_file.close
-
+      out_path = "#{tmp_path}.jpeg"
       begin
-        converted = system('magick', "#{tmp_path}[0]", '-auto-orient', '-quality', '90', out_path) ||
-                    system('heif-convert', '-q', '90', tmp_path, out_path)
-        if converted && File.exist?(out_path) && File.size(out_path) > 100
-          jpg_bytes = File.binread(out_path)
-          self.file_type = :image
-          self.extension = 'jpeg'
-          file.attach(
-            io: StringIO.new(jpg_bytes),
-            filename: file.filename.to_s.sub(/\.(heic|heif)\z/i, '.jpeg'),
-            content_type: 'image/jpeg'
-          )
+        # Prefer heif-convert: ImageMagick needs imagemagick-heic for the HEIC delegate.
+        if heic_convert_success?(tmp_path, out_path)
+          attach_heic_jpeg!(File.binread(out_path))
+          converted = true
         end
       ensure
-        File.delete(out_path) if File.exist?(out_path)
+        FileUtils.rm_f(out_path)
       end
     end
+    # Chrome/Firefox cannot render HEIC — offer a download chip instead of a broken <img>.
+    self.file_type = :file unless converted
   end
 
+  def attach_heic_jpeg!(jpg_bytes)
+    self.file_type = :image
+    self.extension = 'jpeg'
+    file.attach(
+      io: StringIO.new(jpg_bytes),
+      filename: file.filename.to_s.sub(/\.(heic|heif)\z/i, '.jpeg'),
+      content_type: 'image/jpeg'
+    )
+  end
+
+  def heic_convert_success?(tmp_path, out_path)
+    heif = `command -v heif-convert 2>/dev/null`.to_s.strip
+    ok = heif.present? && (
+      system(heif, tmp_path, out_path, out: File::NULL, err: File::NULL) ||
+      system(heif, '-q', '90', tmp_path, out_path, out: File::NULL, err: File::NULL)
+    )
+    ok ||= system('magick', "#{tmp_path}[0]", '-auto-orient', '-quality', '90', out_path, out: File::NULL, err: File::NULL)
+    ok && File.size?(out_path).to_i > 1000
+  end
+
+  # before_save may run before the blob is uploaded; prefer the pending attachable IO.
   def with_raw_attachment_tempfile
     pending_attachable = attachment_changes['file']&.attachable
-    local_io = case pending_attachable
-               when ActionDispatch::Http::UploadedFile, Rack::Test::UploadedFile, Tempfile, File
-                 pending_attachable
-               when Hash
-                 pending_attachable[:io] || pending_attachable['io']
-               end
+    local_io = pending_attachable_io(pending_attachable)
 
     if local_io.respond_to?(:path) && local_io.path.present? && File.exist?(local_io.path)
       yield(local_io.path)
     elsif local_io.respond_to?(:read)
-      local_io.rewind if local_io.respond_to?(:rewind)
-      raw_bytes = local_io.read
-      local_io.rewind if local_io.respond_to?(:rewind)
-      Tempfile.create(['cw_raw_in_', File.extname(file.filename.to_s)]) do |tmp|
-        tmp.binmode
-        tmp.write(raw_bytes)
-        tmp.flush
-        yield(tmp.path)
-      end
+      yield_raw_io_tempfile(local_io) { |path| yield(path) } # rubocop:disable Style/ExplicitBlockArgument
     else
       file.blob.open { |tmp| yield(tmp.path) }
+    end
+  end
+
+  def pending_attachable_io(pending_attachable)
+    case pending_attachable
+    when ActionDispatch::Http::UploadedFile, Rack::Test::UploadedFile, Tempfile, File
+      pending_attachable
+    when Hash
+      pending_attachable[:io] || pending_attachable['io']
+    end
+  end
+
+  def yield_raw_io_tempfile(local_io)
+    local_io.rewind if local_io.respond_to?(:rewind)
+    raw_bytes = local_io.read
+    local_io.rewind if local_io.respond_to?(:rewind)
+    Tempfile.create(['cw_raw_in_', File.extname(file.filename.to_s)]) do |tmp|
+      tmp.binmode
+      tmp.write(raw_bytes)
+      tmp.flush
+      yield(tmp.path)
     end
   end
 
