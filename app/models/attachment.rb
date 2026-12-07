@@ -43,6 +43,10 @@ class Attachment < ApplicationRecord
   has_one_attached :file
   before_save :normalize_raw_image_attachment
   before_save :set_extension
+  # ActiveStorage uploads in after_commit; Message broadcasts in after_create_commit.
+  # Parent after_commit can run first, so agents hit data_url before the object exists in S3
+  # (ActiveStorage::FileNotFoundError → IMAGE_UNAVAILABLE). Flush the upload before commit.
+  after_save :upload_attached_file_before_commit
   validate :acceptable_file
   # Off by default on purpose. Only the paths where we compose a message and are about to send it
   # turn this on, because a refusal on an ingested attachment raises inside the provider webhook
@@ -345,6 +349,14 @@ class Attachment < ApplicationRecord
       tmp.flush
       yield(tmp.path)
     end
+  end
+
+  def upload_attached_file_before_commit
+    change = attachment_changes['file']
+    return unless change
+
+    change.upload
+    attachment_changes.delete('file')
   end
 
   def should_validate_file?
