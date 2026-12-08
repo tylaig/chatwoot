@@ -134,6 +134,7 @@ RUN apk update && apk add --no-cache \
   libheif-tools \
   git \
   vips \
+  vips-heif \
   ffmpeg \
   && gem install bundler -v "$BUNDLER_VERSION"
 
