@@ -1,6 +1,7 @@
 class Captain::Conversation::ResponseBuilderJob < ApplicationJob
   include Captain::Conversation::V1ActionClassifier
   include Captain::Conversation::V1FalsePromiseHandler
+  include Captain::Conversation::V2FalsePromiseHandler
   include Captain::Conversation::V2LifecycleEvents
   include Captain::Conversation::MessageBuilder
   include Captain::Conversation::ResponseLifecycleLogging
@@ -57,6 +58,9 @@ class Captain::Conversation::ResponseBuilderJob < ApplicationJob
     @v2_handoff_tool_completed = runner_service.handoff_completed?
     return process_response if v2_handoff_tool_completed?
     return if runner_service.response_discarded? || newer_customer_message_arrived?
+
+    repair_v2_false_promise_response(message_history) if conversation_pending?
+    return if newer_customer_message_arrived?
 
     process_response
   end
