@@ -74,10 +74,10 @@ periodic_assignment_job:
   class: 'AutoAssignment::PeriodicAssignmentJob'
   queue: scheduled_jobs
 
-# Daily 14:00 America/Sao_Paulo soft “we're back” nudge (17:00 UTC; BRT is UTC-3 year-round).
+# Daily 11:00 America/Sao_Paulo soft “we're back” nudge (14:00 UTC; BRT is UTC-3 year-round).
 # No-op unless SOFT_BACK_ONLINE_NUDGE_ACCOUNT_ID is set on the host (Games Safari = 1).
 soft_back_online_nudge_job:
-  cron: '0 17 * * *'
+  cron: '0 14 * * *'
   class: 'Conversations::SoftBackOnlineNudgeJob'
   queue: scheduled_jobs
 
