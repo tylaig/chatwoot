@@ -148,6 +148,24 @@ RSpec.describe '/api/v1/widget/messages', type: :request do
         expect(conversation.label_list).not_to include('vip')
       end
 
+      it 'reuses an open conversation from a sibling guest ContactInbox and retargets it' do
+        sibling = create(:contact_inbox, contact: contact, inbox: web_widget.inbox)
+        sibling_token = Widget::TokenService.new(
+          payload: { source_id: sibling.source_id, inbox_id: web_widget.inbox.id }
+        ).generate_token
+
+        expect do
+          post api_v1_widget_messages_url,
+               params: { website_token: web_widget.website_token, message: { content: 'from new session', timestamp: Time.current } },
+               headers: { 'X-Auth-Token' => sibling_token },
+               as: :json
+        end.not_to change(Conversation, :count)
+
+        expect(response).to have_http_status(:success)
+        expect(conversation.reload.contact_inbox_id).to eq(sibling.id)
+        expect(conversation.messages.incoming.last.content).to eq('from new session')
+      end
+
       it 'does not create the message' do
         conversation.destroy! # Test all params
         message_params = { content: "#{'h' * 150 * 1000}a", timestamp: Time.current }

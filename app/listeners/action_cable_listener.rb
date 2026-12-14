@@ -355,14 +355,17 @@ class ActionCableListener < BaseListener # rubocop:disable Metrics/ClassLength
   end
 
   def typing_event_listener_tokens(account, conversation, user)
-    current_user_token = if user.is_a?(Contact)
-                           conversation.contact_inbox.pubsub_token
-                         elsif user.respond_to?(:pubsub_token)
-                           user.pubsub_token
-                         end
+    contact_tokens = contact_inbox_tokens(conversation.contact_inbox)
+    tokens = user_tokens(account, conversation.inbox.members) + contact_tokens
 
-    tokens = user_tokens(account, conversation.inbox.members) + [conversation.contact_inbox.pubsub_token]
-    current_user_token.present? ? tokens - [current_user_token] : tokens
+    # Do not echo typing back to the contact's own sessions.
+    if user.is_a?(Contact)
+      tokens - contact_tokens
+    elsif user.respond_to?(:pubsub_token)
+      tokens - [user.pubsub_token]
+    else
+      tokens
+    end
   end
 
   def user_tokens(account, agents)
@@ -379,10 +382,19 @@ class ActionCableListener < BaseListener # rubocop:disable Metrics/ClassLength
     contact_inbox_tokens(contact_inbox)
   end
 
+  # Identified (hmac) contacts already fan out to every verified ContactInbox.
+  # Guests mint a new ContactInbox per browser session; widget conversation
+  # reuse then lets that session HTTP into an older open thread while ActionCable
+  # still streamed only on the conversation's original pubsub_token — so the
+  # active tab stayed blind until a later HTTP sync (GS #117145 / #115264).
   def contact_inbox_tokens(contact_inbox)
     contact = contact_inbox.contact
 
-    contact_inbox.hmac_verified? ? contact.contact_inboxes.where(hmac_verified: true).filter_map(&:pubsub_token) : [contact_inbox.pubsub_token]
+    if contact_inbox.hmac_verified?
+      contact.contact_inboxes.where(hmac_verified: true).filter_map(&:pubsub_token)
+    else
+      contact.contact_inboxes.where(inbox_id: contact_inbox.inbox_id).filter_map(&:pubsub_token)
+    end
   end
 
   def group_members_data(contact, _account)

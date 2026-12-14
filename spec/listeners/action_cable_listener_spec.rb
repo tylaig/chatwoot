@@ -128,6 +128,20 @@ describe ActionCableListener do
       )
       listener.message_created(event)
     end
+
+    it 'fans out to every guest ContactInbox on the same inbox' do
+      expect(conversation.inbox.reload.inbox_members.count).to eq(1)
+      sibling = create(:contact_inbox, contact: conversation.contact, inbox: inbox, hmac_verified: false)
+
+      expect(ActionCableBroadcastJob).to receive(:perform_now).with(
+        a_collection_containing_exactly(
+          agent.pubsub_token, admin.pubsub_token, conversation.contact_inbox.pubsub_token, sibling.pubsub_token
+        ),
+        'message.created',
+        message.push_event_data.merge(account_id: account.id)
+      )
+      listener.message_created(event)
+    end
   end
 
   describe '#typing_on' do

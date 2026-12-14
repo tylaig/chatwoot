@@ -12,16 +12,52 @@ class Api::V1::Widget::BaseController < ApplicationController
       verified_contact_inbox_ids = @contact.contact_inboxes.where(inbox_id: auth_token_params[:inbox_id], hmac_verified: true).map(&:id)
       @conversations = @contact.conversations.where(contact_inbox_id: verified_contact_inbox_ids)
     else
-      @conversations = @contact_inbox.conversations.where(inbox_id: auth_token_params[:inbox_id])
+      @conversations = contact_scoped_conversations
     end
   end
 
   def conversation
-    @conversation ||= conversations.last
+    @conversation ||= conversations.order(created_at: :desc).first
+    retarget_contact_inbox!(@conversation) if @conversation
+    @conversation
   end
 
   def create_conversation
+    reusable = reusable_conversation
+    if reusable
+      retarget_contact_inbox!(reusable)
+      return reusable
+    end
+
     ::Conversation.create!(conversation_params)
+  end
+
+  # Web widgets mint a new ContactInbox (source_id) per browser session. Without
+  # contact-level lookup, an open/snoozed thread on an older ContactInbox is
+  # invisible and the first message opens a duplicate conversation.
+  def contact_scoped_conversations
+    scope = @contact.conversations.where(inbox_id: auth_token_params[:inbox_id])
+    return scope if inbox.lock_to_single_conversation?
+
+    scope.where(contact_inbox_id: @contact_inbox.id).or(scope.where.not(status: :resolved))
+  end
+
+  def reusable_conversation
+    scope = @contact.conversations.where(inbox_id: inbox.id)
+    if inbox.lock_to_single_conversation?
+      scope.order(created_at: :desc).first
+    else
+      scope.where.not(status: :resolved).order(created_at: :desc).first
+    end
+  end
+
+  # Point the open thread at the ContactInbox of the session that is active so
+  # presence / typing and any single-token subscribers follow that tab.
+  # Message fan-out still covers sibling ContactInboxes via ActionCableListener.
+  def retarget_contact_inbox!(conversation)
+    return if conversation.contact_inbox_id == @contact_inbox.id
+
+    conversation.update_column(:contact_inbox_id, @contact_inbox.id) # rubocop:disable Rails/SkipsModelValidations -- bookkeeping only; avoid conversation callbacks on every widget hit
   end
 
   def inbox
