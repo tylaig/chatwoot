@@ -395,6 +395,18 @@ class ActionCableListener < BaseListener # rubocop:disable Metrics/ClassLength
     end
   end
 
+  # Typing is chatty and ephemeral; message.created/updated is what the WebWidget
+  # contact must see immediately. Both used to share Sidekiq `critical` with
+  # SendReplyJob — under load the widget sat blind for minutes while agent rows
+  # were already persisted (GS #115264 / #109977). Run them inline.
+  IMMEDIATE_BROADCAST_EVENTS = [
+    CONVERSATION_TYPING_ON,
+    CONVERSATION_TYPING_OFF,
+    CONVERSATION_RECORDING,
+    MESSAGE_CREATED,
+    MESSAGE_UPDATED
+  ].freeze
+
   def broadcast(account, tokens, event_name, data, include_performer: true)
     return if tokens.blank?
 
@@ -403,7 +415,12 @@ class ActionCableListener < BaseListener # rubocop:disable Metrics/ClassLength
     # Useful in cases like conversation assignment for generating a notification with assigner name.
     payload[:performer] = Current.user&.push_event_data if include_performer && Current.user.present?
 
-    ::ActionCableBroadcastJob.perform_later(tokens.uniq, event_name, payload)
+    members = tokens.uniq
+    if IMMEDIATE_BROADCAST_EVENTS.include?(event_name)
+      ::ActionCableBroadcastJob.perform_now(members, event_name, payload)
+    else
+      ::ActionCableBroadcastJob.perform_later(members, event_name, payload)
+    end
   end
 end
 

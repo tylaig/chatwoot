@@ -94,7 +94,7 @@ class Conversation < ApplicationRecord
   validates :uuid, uniqueness: true
   validate :validate_referer_url
 
-  enum status: { open: 0, resolved: 1, pending: 2, snoozed: 3 }
+  enum status: { open: 0, resolved: 1, pending: 2, snoozed: 3, awaiting_resolution: 4 }
   enum priority: { low: 0, medium: 1, high: 2, urgent: 3 }
   enum group_type: { individual: 0, group: 1 }, _prefix: true
 
@@ -239,7 +239,7 @@ class Conversation < ApplicationRecord
   # the last save, and every status callback reads `saved_change_to_status?`
   # from it.
   def toggled_status
-    return :open if pending? || snoozed?
+    return :open if pending? || snoozed? || awaiting_resolution?
 
     open? ? :resolved : :open
   end
@@ -250,9 +250,17 @@ class Conversation < ApplicationRecord
   end
 
   def bot_handoff!(dispatch_event: true)
-    update!(waiting_since: Time.current) if waiting_since.blank?
+    self.waiting_since = Time.current if waiting_since.blank?
     self.ai_assignee = nil
     open!
+    # AutoAssignmentHandler also enqueues on open / bot release; keep an explicit
+    # post-commit enqueue so V2 still runs if the open transition was a no-op.
+    if inbox&.enable_auto_assignment? && inbox&.auto_assignment_v2_enabled? && assignee_id.blank?
+      inbox_id_for_assign = inbox.id
+      ActiveRecord.after_all_transactions_commit do
+        AutoAssignment::AssignmentJob.enqueue_for_inbox(inbox_id_for_assign)
+      end
+    end
     dispatch_bot_handoff_event if dispatch_event
   end
 

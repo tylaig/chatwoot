@@ -68,10 +68,17 @@ delete_accounts_job:
   class: 'Internal::DeleteAccountsJob'
   queue: scheduled_jobs
 
-# executed every 30 minutes for assignment_v2
+# executed every 5 minutes for assignment_v2 (safety net when in-flight coalesce misses a handoff)
 periodic_assignment_job:
-  cron: '*/30 * * * *'
+  cron: '*/5 * * * *'
   class: 'AutoAssignment::PeriodicAssignmentJob'
+  queue: scheduled_jobs
+
+# Daily 11:00 America/Sao_Paulo soft “we're back” nudge (14:00 UTC; BRT is UTC-3 year-round).
+# No-op unless SOFT_BACK_ONLINE_NUDGE_ACCOUNT_ID is set on the host (Games Safari = 1).
+soft_back_online_nudge_job:
+  cron: '0 14 * * *'
+  class: 'Conversations::SoftBackOnlineNudgeJob'
   queue: scheduled_jobs
 
 # executed daily at 2230 UTC

@@ -367,6 +367,118 @@ RSpec.describe Captain::Conversation::ResponseBuilderJob, type: :job do
         allow(account).to receive(:feature_enabled?).with('captain_integration_v2').and_return(true)
       end
 
+      context 'when false promise harness is enabled in account settings' do
+        before do
+          account.update!(settings: account.settings.merge('captain_false_promise_harness_enabled' => true))
+        end
+
+        it 'does not run the false promise harness when the account setting is disabled' do
+          account.update!(settings: account.settings.merge('captain_false_promise_harness_enabled' => false))
+          expect(Captain::Llm::AssistantFalsePromiseService).not_to receive(:new)
+
+          described_class.perform_now(conversation, assistant)
+
+          expect(conversation.messages.outgoing.last.content).to eq('Hey, welcome to Captain V2')
+        end
+
+        it 'sends the original response when the detector marks it safe' do
+          expect(mock_false_promise_service).to receive(:detect).with(
+            message_history: [{ content: 'Hello', role: 'user' }],
+            assistant_response: 'Hey, welcome to Captain V2'
+          ).and_return({
+                         'decision' => 'safe',
+                         'reason' => 'safe_response',
+                         'model' => assistant_model
+                       })
+
+          described_class.perform_now(conversation, assistant)
+
+          expect(conversation.reload.status).to eq('pending')
+          expect(conversation.messages.outgoing.last.content).to eq('Hey, welcome to Captain V2')
+        end
+
+        it 'regenerates future-work promises through the V2 agent runner' do
+          allow(mock_agent_runner_service).to receive(:generate_response)
+            .and_return(
+              {
+                'response_parts' => [{ 'text' => 'Vou verificar seu pedido agora.', 'citation_indexes' => [] }],
+                'response' => 'Vou verificar seu pedido agora.',
+                'reasoning' => 'Need shopify lookup'
+              },
+              {
+                'response_parts' => [{ 'text' => 'Encontrei o pedido #123 pago.', 'citation_indexes' => [] }],
+                'response' => 'Encontrei o pedido #123 pago.',
+                'reasoning' => 'Order found'
+              }
+            )
+          allow(mock_false_promise_service).to receive(:detect)
+            .and_return(
+              {
+                'decision' => 'future_work_promise',
+                'reason' => 'future_check_or_investigation',
+                'model' => assistant_model
+              },
+              {
+                'decision' => 'safe',
+                'reason' => 'answers_with_verified_data',
+                'model' => assistant_model
+              }
+            )
+
+          described_class.perform_now(conversation, assistant)
+
+          expect(conversation.reload.status).to eq('pending')
+          expect(conversation.messages.outgoing.last.content).to eq('Encontrei o pedido #123 pago.')
+          expect(mock_agent_runner_service).to have_received(:generate_response).with(
+            message_history: [{ content: 'Hello', role: 'user' }]
+          )
+          expect(mock_agent_runner_service).to have_received(:generate_response).with(
+            message_history: [
+              { content: 'Hello', role: 'user' },
+              { role: 'assistant', content: 'Vou verificar seu pedido agora.', agent_name: nil },
+              { role: 'user', content: Captain::Conversation::V1FalsePromiseHandler::FUTURE_PROMISE_REPAIR_INSTRUCTION }
+            ]
+          )
+        end
+
+        it 'hands off when V2 repair still contains a future-work promise' do
+          allow(mock_agent_runner_service).to receive(:generate_response)
+            .and_return(
+              {
+                'response_parts' => [{ 'text' => 'Vou consultar o catálogo.', 'citation_indexes' => [] }],
+                'response' => 'Vou consultar o catálogo.'
+              },
+              {
+                'response_parts' => [{ 'text' => 'Já estou verificando e te retorno.', 'citation_indexes' => [] }],
+                'response' => 'Já estou verificando e te retorno.'
+              }
+            )
+          allow(mock_false_promise_service).to receive(:detect).and_return({
+                                                                             'decision' => 'future_work_promise',
+                                                                             'reason' => 'future_check_or_investigation',
+                                                                             'model' => assistant_model
+                                                                           })
+
+          described_class.perform_now(conversation, assistant)
+
+          expect(conversation.reload.status).to eq('open')
+          expect(conversation.messages.outgoing.last.content).to eq(I18n.t('conversations.captain.handoff'))
+          expect(conversation.messages.outgoing.pluck(:content)).not_to include('Vou consultar o catálogo.')
+        end
+
+        it 'skips the false promise harness when the handoff tool already completed' do
+          allow(mock_agent_runner_service).to receive(:handoff_completed?).and_return(true)
+          allow(mock_agent_runner_service).to receive(:generate_response) do
+            conversation.update!(status: :open)
+            { 'response' => 'Vou verificar e te retorno.', 'handoff_tool_called' => true }
+          end
+
+          expect(Captain::Llm::AssistantFalsePromiseService).not_to receive(:new)
+
+          described_class.perform_now(conversation, assistant)
+        end
+      end
+
       context 'with message burst protection' do
         it 'passes the responding message id to the runner' do
           expect(Captain::Assistant::AgentRunnerService).to receive(:new).with(
