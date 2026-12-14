@@ -17,6 +17,25 @@ const isMessageInActiveConversation = (getters, message) => {
 const WIDGET_PRESENCE_INTERVAL = 60000;
 
 class ActionCableConnector extends BaseActionCableConnector {
+  // contact.merged used to call this without a definition — after identity
+  // merge the widget kept the stale RoomChannel subscription.
+  static refreshConnector(pubsubToken) {
+    if (!pubsubToken || !window.WOOT_WIDGET) {
+      return null;
+    }
+
+    if (window.actionCable) {
+      window.actionCable.disconnect();
+    }
+
+    window.chatwootPubsubToken = pubsubToken;
+    window.actionCable = new ActionCableConnector(
+      window.WOOT_WIDGET,
+      pubsubToken
+    );
+    return window.actionCable;
+  }
+
   constructor(app, pubsubToken) {
     super(app, pubsubToken, '', WIDGET_PRESENCE_INTERVAL);
     this.events = {
@@ -29,6 +48,12 @@ class ActionCableConnector extends BaseActionCableConnector {
       'presence.update': this.onPresenceUpdate,
       'contact.merged': this.onContactMerge,
     };
+    this.onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        this.syncLatestMessages();
+      }
+    };
+    document.addEventListener('visibilitychange', this.onVisibilityChange);
   }
 
   onDisconnected = () => {
@@ -41,6 +66,11 @@ class ActionCableConnector extends BaseActionCableConnector {
     // that happened while disconnected is reflected, keeping the reply box state correct.
     this.app.$store.dispatch('conversationAttributes/getAttributes');
   };
+
+  disconnect() {
+    document.removeEventListener('visibilitychange', this.onVisibilityChange);
+    super.disconnect();
+  }
 
   setLastMessageId = () => {
     this.app.$store.dispatch('conversation/setLastMessageId');

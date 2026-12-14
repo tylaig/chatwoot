@@ -130,8 +130,11 @@ RUN apk update && apk add --no-cache \
   tzdata \
   postgresql-client \
   imagemagick \
+  imagemagick-heic \
+  libheif-tools \
   git \
   vips \
+  vips-heif \
   ffmpeg \
   && gem install bundler -v "$BUNDLER_VERSION"
 

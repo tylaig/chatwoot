@@ -80,7 +80,10 @@ RSpec.describe AutoAssignment::AssignmentJob, type: :job do
   end
 
   describe '.enqueue_for_inbox' do
-    after { Redis::Alfred.delete(format(Redis::Alfred::AUTO_ASSIGNMENT_IN_FLIGHT_KEY, inbox_id: inbox.id)) }
+    after do
+      Redis::Alfred.delete(format(Redis::Alfred::AUTO_ASSIGNMENT_IN_FLIGHT_KEY, inbox_id: inbox.id))
+      Redis::Alfred.delete(format(Redis::Alfred::AUTO_ASSIGNMENT_PENDING_KEY, inbox_id: inbox.id))
+    end
 
     it 'enqueues one run per inbox and coalesces concurrent triggers' do
       allow(described_class).to receive(:perform_later).and_return(true)
@@ -88,6 +91,25 @@ RSpec.describe AutoAssignment::AssignmentJob, type: :job do
       expect(described_class.enqueue_for_inbox(inbox.id)).to be(true)
       expect(described_class.enqueue_for_inbox(inbox.id)).to be(false)
       expect(described_class).to have_received(:perform_later).once
+      expect(Redis::Alfred.get(format(Redis::Alfred::AUTO_ASSIGNMENT_PENDING_KEY, inbox_id: inbox.id))).to eq('1')
+    end
+
+    it 're-scans when a coalesced trigger arrives mid-run' do
+      service = instance_double(AutoAssignment::AssignmentService)
+      allow(AutoAssignment::AssignmentService).to receive(:new).with(inbox: inbox).and_return(service)
+      call_count = 0
+      allow(service).to receive(:perform_bulk_assignment) do
+        call_count += 1
+        if call_count == 1
+          Redis::Alfred.set(format(Redis::Alfred::AUTO_ASSIGNMENT_PENDING_KEY, inbox_id: inbox.id), '1', ex: 300)
+        end
+        0
+      end
+
+      described_class.new.perform(inbox_id: inbox.id, token: 'run-token')
+
+      expect(service).to have_received(:perform_bulk_assignment).twice
+      expect(Redis::Alfred.get(format(Redis::Alfred::AUTO_ASSIGNMENT_PENDING_KEY, inbox_id: inbox.id))).to be_nil
     end
 
     it 'does not release a newer run marker when its own token is stale' do

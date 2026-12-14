@@ -229,23 +229,18 @@ class Attachment < ApplicationRecord
 
     ctype = file.blob&.content_type.to_s.downcase
     fname = file.filename.to_s.downcase
-    return unless ctype.include?('tiff') || ctype.include?('dng') || fname.end_with?('.dng', '.tif', '.tiff')
+    return convert_heic_to_jpeg! if heic_like?(ctype, fname)
+    return unless dng_tiff_like?(ctype, fname)
 
+    convert_dng_tiff_to_jpeg!
+  rescue StandardError => e
+    Rails.logger.warn("[Attachment#normalize_raw_image_attachment] Failed for attachment #{id}: #{e.message}")
+  end
+
+  def convert_dng_tiff_to_jpeg!
     file.blob.open do |tmp|
-      data = File.binread(tmp.path)
-      jpegs = []
-      pos = 0
-      while (start_idx = data.index("\xFF\xD8\xFF".b, pos))
-        end_idx = data.index("\xFF\xD9".b, start_idx + 3)
-        break unless end_idx
-
-        jpg_bytes = data[start_idx..(end_idx + 1)]
-        jpegs << jpg_bytes if jpg_bytes.bytesize > 10_000
-        pos = end_idx + 2
-      end
-
-      best_jpg = jpegs.max_by(&:bytesize)
-      return unless best_jpg && best_jpg.bytesize > 15_000
+      best_jpg = extract_largest_embedded_jpeg(File.binread(tmp.path))
+      next unless best_jpg && best_jpg.bytesize > 15_000
 
       self.file_type = :image
       self.extension = 'jpeg'
@@ -255,8 +250,68 @@ class Attachment < ApplicationRecord
         content_type: 'image/jpeg'
       )
     end
-  rescue StandardError => e
-    Rails.logger.warn("[Attachment#normalize_raw_image_attachment] Failed for attachment #{id}: #{e.message}")
+  end
+
+  def extract_largest_embedded_jpeg(data)
+    jpegs = []
+    pos = 0
+    while (start_idx = data.index("\xFF\xD8\xFF".b, pos))
+      end_idx = data.index("\xFF\xD9".b, start_idx + 3)
+      break unless end_idx
+
+      jpg_bytes = data[start_idx..(end_idx + 1)]
+      jpegs << jpg_bytes if jpg_bytes.bytesize > 10_000
+      pos = end_idx + 2
+    end
+    jpegs.max_by(&:bytesize)
+  end
+
+  def heic_like?(ctype = file.blob&.content_type.to_s.downcase, fname = file.filename.to_s.downcase)
+    ctype.include?('heic') || ctype.include?('heif') || fname.end_with?('.heic', '.heif')
+  end
+
+  def dng_tiff_like?(ctype, fname)
+    ctype.include?('tiff') || ctype.include?('dng') || fname.end_with?('.dng', '.tif', '.tiff')
+  end
+
+  # Chrome/Firefox cannot render HEIC/HEIF. Convert at ingest when heif-convert is available so
+  # dashboard previews and downloads work for agents. Without the binary, fall back to file type
+  # so the UI offers a download chip instead of a broken <img>.
+  def convert_heic_to_jpeg!
+    converter = heif_convert_bin
+    unless converter
+      self.file_type = :file
+      return
+    end
+
+    out = nil
+    converted = false
+    file.blob.open do |tmp|
+      out = "#{tmp.path}.jpg"
+      ok = system(converter, tmp.path, out, out: File::NULL, err: File::NULL)
+      next unless ok && File.file?(out) && File.size(out) > 1000
+
+      attach_converted_jpeg!(out)
+      converted = true
+    end
+    self.file_type = :file unless converted
+  ensure
+    FileUtils.rm_f(out) if out
+  end
+
+  def attach_converted_jpeg!(path)
+    self.file_type = :image
+    self.extension = 'jpg'
+    file.attach(
+      io: File.open(path, 'rb'),
+      filename: file.filename.to_s.sub(/\.(heic|heif)\z/i, '.jpg'),
+      content_type: 'image/jpeg'
+    )
+  end
+
+  def heif_convert_bin
+    path = `command -v heif-convert 2>/dev/null`.to_s.strip
+    path.presence
   end
 
   def should_validate_file?

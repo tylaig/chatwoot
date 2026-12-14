@@ -101,7 +101,7 @@ describe ActionCableListener do
       # HACK: to reload conversation inbox members
       expect(conversation.inbox.reload.inbox_members.count).to eq(1)
 
-      expect(ActionCableBroadcastJob).to receive(:perform_later).with(
+      expect(ActionCableBroadcastJob).to receive(:perform_now).with(
         a_collection_containing_exactly(
           agent.pubsub_token, admin.pubsub_token, conversation.contact_inbox.pubsub_token
         ),
@@ -119,9 +119,23 @@ describe ActionCableListener do
       create(:contact_inbox, contact: conversation.contact, inbox: inbox)
       verified_contact_inbox = create(:contact_inbox, contact: conversation.contact, inbox: inbox, hmac_verified: true)
 
-      expect(ActionCableBroadcastJob).to receive(:perform_later).with(
+      expect(ActionCableBroadcastJob).to receive(:perform_now).with(
         a_collection_containing_exactly(
           agent.pubsub_token, admin.pubsub_token, conversation.contact_inbox.pubsub_token, verified_contact_inbox.pubsub_token
+        ),
+        'message.created',
+        message.push_event_data.merge(account_id: account.id)
+      )
+      listener.message_created(event)
+    end
+
+    it 'fans out to every guest ContactInbox on the same inbox' do
+      expect(conversation.inbox.reload.inbox_members.count).to eq(1)
+      sibling = create(:contact_inbox, contact: conversation.contact, inbox: inbox, hmac_verified: false)
+
+      expect(ActionCableBroadcastJob).to receive(:perform_now).with(
+        a_collection_containing_exactly(
+          agent.pubsub_token, admin.pubsub_token, conversation.contact_inbox.pubsub_token, sibling.pubsub_token
         ),
         'message.created',
         message.push_event_data.merge(account_id: account.id)
@@ -137,7 +151,7 @@ describe ActionCableListener do
     it 'sends message to account admins, inbox agents and the contact' do
       # HACK: to reload conversation inbox members
       expect(conversation.inbox.reload.inbox_members.count).to eq(1)
-      expect(ActionCableBroadcastJob).to receive(:perform_later).with(
+      expect(ActionCableBroadcastJob).to receive(:perform_now).with(
         a_collection_containing_exactly(
           admin.pubsub_token, conversation.contact_inbox.pubsub_token
         ),
@@ -157,7 +171,7 @@ describe ActionCableListener do
     it 'sends message to account admins, inbox agents and the contact' do
       # HACK: to reload conversation inbox members
       expect(conversation.inbox.reload.inbox_members.count).to eq(1)
-      expect(ActionCableBroadcastJob).to receive(:perform_later).with(
+      expect(ActionCableBroadcastJob).to receive(:perform_now).with(
         a_collection_containing_exactly(
           admin.pubsub_token, agent.pubsub_token
         ),
@@ -177,7 +191,7 @@ describe ActionCableListener do
 
     it 'sends message to account admins, inbox agents and the contact' do
       expect(conversation.inbox.reload.inbox_members.count).to eq(1)
-      expect(ActionCableBroadcastJob).to receive(:perform_later).with(
+      expect(ActionCableBroadcastJob).to receive(:perform_now).with(
         a_collection_containing_exactly(
           admin.pubsub_token, agent.pubsub_token, conversation.contact_inbox.pubsub_token
         ),
@@ -197,7 +211,7 @@ describe ActionCableListener do
     it 'sends message to account admins, inbox agents and the contact' do
       # HACK: to reload conversation inbox members
       expect(conversation.inbox.reload.inbox_members.count).to eq(1)
-      expect(ActionCableBroadcastJob).to receive(:perform_later).with(
+      expect(ActionCableBroadcastJob).to receive(:perform_now).with(
         a_collection_containing_exactly(
           admin.pubsub_token, conversation.contact_inbox.pubsub_token
         ),
@@ -428,9 +442,11 @@ describe ActionCableListener do
 
     it 'keeps the private note out of every contact-bound conversation payload' do
       payloads = []
-      allow(ActionCableBroadcastJob).to receive(:perform_later) do |tokens, _event, payload|
+      capture = lambda do |tokens, _event, payload|
         payloads << payload if tokens.include?(contact_token)
       end
+      allow(ActionCableBroadcastJob).to receive(:perform_later, &capture)
+      allow(ActionCableBroadcastJob).to receive(:perform_now, &capture)
 
       listener.conversation_created(Events::Base.new(:'conversation.created', Time.zone.now, conversation: conversation))
       listener.conversation_status_changed(Events::Base.new(:'conversation.status_changed', Time.zone.now, conversation: conversation))

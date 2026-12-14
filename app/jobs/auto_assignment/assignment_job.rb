@@ -6,10 +6,17 @@ class AutoAssignment::AssignmentJob < ApplicationJob
   # Coalesce per inbox: at most one AssignmentJob per inbox is in-flight
   # (queued or running) at any time. The marker carries a token so a job only
   # releases its own claim (a newer job may have taken it after a TTL lapse).
+  # When a trigger lands while a run is already claimed, mark PENDING so the
+  # in-flight job re-scans (or we re-enqueue after release) — otherwise a Leo
+  # handoff mid-scan is dropped until PeriodicAssignment (was 30m).
   def self.enqueue_for_inbox(inbox_id)
     key = format(::Redis::Alfred::AUTO_ASSIGNMENT_IN_FLIGHT_KEY, inbox_id: inbox_id)
     token = SecureRandom.uuid
-    return false unless ::Redis::Alfred.set(key, token, nx: true, ex: IN_FLIGHT_TTL)
+    unless ::Redis::Alfred.set(key, token, nx: true, ex: IN_FLIGHT_TTL)
+      pending_key = format(::Redis::Alfred::AUTO_ASSIGNMENT_PENDING_KEY, inbox_id: inbox_id)
+      ::Redis::Alfred.set(pending_key, '1', ex: IN_FLIGHT_TTL)
+      return false
+    end
 
     return true if perform_later(inbox_id: inbox_id, token: token)
 
@@ -26,14 +33,21 @@ class AutoAssignment::AssignmentJob < ApplicationJob
     inbox = Inbox.find_by(id: inbox_id)
     return unless inbox
 
+    pending_key = format(::Redis::Alfred::AUTO_ASSIGNMENT_PENDING_KEY, inbox_id: inbox_id)
     service = AutoAssignment::AssignmentService.new(inbox: inbox)
-    assigned_count = service.perform_bulk_assignment(limit: bulk_assignment_limit)
-    Rails.logger.info "Assigned #{assigned_count} conversations for inbox #{inbox.id}"
+
+    loop do
+      ::Redis::Alfred.delete(pending_key)
+      assigned_count = service.perform_bulk_assignment(limit: bulk_assignment_limit)
+      Rails.logger.info "Assigned #{assigned_count} conversations for inbox #{inbox.id}"
+      break if ::Redis::Alfred.get(pending_key).blank?
+    end
   rescue StandardError => e
     Rails.logger.error "Bulk assignment failed for inbox #{inbox_id}: #{e.message}"
     raise e if Rails.env.test?
   ensure
     release_in_flight(inbox_id, token)
+    reenqueue_if_pending(inbox_id)
   end
 
   private
@@ -46,6 +60,16 @@ class AutoAssignment::AssignmentJob < ApplicationJob
 
     key = format(::Redis::Alfred::AUTO_ASSIGNMENT_IN_FLIGHT_KEY, inbox_id: inbox_id)
     ::Redis::Alfred.delete_if_equals(key, token)
+  end
+
+  # A PENDING bit set after our last loop check (or after we released the gate)
+  # must not wait for PeriodicAssignment.
+  def reenqueue_if_pending(inbox_id)
+    pending_key = format(::Redis::Alfred::AUTO_ASSIGNMENT_PENDING_KEY, inbox_id: inbox_id)
+    return if ::Redis::Alfred.get(pending_key).blank?
+
+    ::Redis::Alfred.delete(pending_key)
+    self.class.enqueue_for_inbox(inbox_id)
   end
 
   def bulk_assignment_limit
